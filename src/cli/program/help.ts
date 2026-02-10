@@ -66,11 +66,8 @@ export function configureProgramHelp(program: Command, ctx: ProgramContext) {
     outputError: (str, write) => write(theme.error(str)),
   });
 
-  if (
-    process.argv.includes("-V") ||
-    process.argv.includes("--version") ||
-    process.argv.includes("-v")
-  ) {
+  const versionArg = process.argv[2];
+  if (versionArg === "-V" || versionArg === "--version" || versionArg === "-v") {
     console.log(ctx.programVersion);
     process.exit(0);
   }

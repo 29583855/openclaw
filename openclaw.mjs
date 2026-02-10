@@ -11,6 +11,22 @@ if (module.enableCompileCache && !process.env.NODE_DISABLE_COMPILE_CACHE) {
   }
 }
 
+// Fast-path: print version and exit without loading the full CLI module graph.
+// Avoids process respawn + 28MB dist import for a simple version query.
+const _versionArg = process.argv[2];
+const _versionFlag = _versionArg === "--version" || _versionArg === "-v" || _versionArg === "-V";
+if (_versionFlag) {
+  let _version = process.env.OPENCLAW_BUNDLED_VERSION;
+  if (!_version) {
+    try {
+      const _require = module.createRequire(import.meta.url);
+      _version = _require("./package.json").version;
+    } catch {}
+  }
+  console.log(_version || "0.0.0");
+  process.exit(0);
+}
+
 const isModuleNotFoundError = (err) =>
   err && typeof err === "object" && "code" in err && err.code === "ERR_MODULE_NOT_FOUND";
 
