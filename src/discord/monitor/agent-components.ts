@@ -11,19 +11,29 @@ import type { OpenClawConfig } from "../../config/config.js";
 import { logVerbose } from "../../globals.js";
 import { enqueueSystemEvent } from "../../infra/system-events.js";
 import { logDebug, logError } from "../../logger.js";
+import { buildPairingReply } from "../../pairing/pairing-messages.js";
+import {
+  readChannelAllowFromStore,
+  upsertChannelPairingRequest,
+} from "../../pairing/pairing-store.js";
 import { resolveAgentRoute } from "../../routing/resolve-route.js";
 import {
-  allowListMatches,
   type DiscordGuildEntryResolved,
   normalizeDiscordAllowList,
   normalizeDiscordSlug,
+  resolveDiscordAllowListMatch,
   resolveDiscordChannelConfigWithFallback,
   resolveDiscordGuildEntry,
   resolveDiscordUserAllowed,
 } from "./allow-list.js";
+import { formatDiscordUserTag } from "./format.js";
 
 const AGENT_BUTTON_KEY = "agent";
 const AGENT_SELECT_KEY = "agentsel";
+
+type DiscordUser = Parameters<typeof formatDiscordUserTag>[0];
+
+type AgentComponentInteraction = ButtonInteraction | StringSelectMenuInteraction;
 
 export type AgentComponentContext = {
   cfg: OpenClawConfig;
@@ -93,6 +103,85 @@ function isThreadChannelType(channelType: number | undefined): boolean {
   );
 }
 
+async function ensureDmComponentAuthorized(params: {
+  ctx: AgentComponentContext;
+  interaction: AgentComponentInteraction;
+  user: DiscordUser;
+  componentLabel: string;
+}): Promise<boolean> {
+  const { ctx, interaction, user, componentLabel } = params;
+  const dmPolicy = ctx.dmPolicy ?? "pairing";
+  if (dmPolicy === "disabled") {
+    logVerbose(`agent ${componentLabel}: blocked (DM policy disabled)`);
+    try {
+      await interaction.reply({
+        content: "DM interactions are disabled.",
+        ephemeral: true,
+      });
+    } catch {
+      // Interaction may have expired
+    }
+    return false;
+  }
+  if (dmPolicy === "open") {
+    return true;
+  }
+
+  const storeAllowFrom = await readChannelAllowFromStore("discord").catch(() => []);
+  const effectiveAllowFrom = [...(ctx.allowFrom ?? []), ...storeAllowFrom];
+  const allowList = normalizeDiscordAllowList(effectiveAllowFrom, ["discord:", "user:", "pk:"]);
+  const allowMatch = allowList
+    ? resolveDiscordAllowListMatch({
+        allowList,
+        candidate: {
+          id: user.id,
+          name: user.username,
+          tag: formatDiscordUserTag(user),
+        },
+      })
+    : { allowed: false };
+  if (allowMatch.allowed) {
+    return true;
+  }
+
+  if (dmPolicy === "pairing") {
+    const { code, created } = await upsertChannelPairingRequest({
+      channel: "discord",
+      id: user.id,
+      meta: {
+        tag: formatDiscordUserTag(user),
+        name: user.username,
+      },
+    });
+    try {
+      await interaction.reply({
+        content: created
+          ? buildPairingReply({
+              channel: "discord",
+              idLine: `Your Discord user id: ${user.id}`,
+              code,
+            })
+          : "Pairing already requested. Ask the bot owner to approve your code.",
+        ephemeral: true,
+      });
+    } catch {
+      // Interaction may have expired
+    }
+    return false;
+  }
+
+  logVerbose(`agent ${componentLabel}: blocked DM user ${user.id} (not in allowFrom)`);
+  try {
+    await interaction.reply({
+      content: `You are not authorized to use this ${componentLabel}.`,
+      ephemeral: true,
+    });
+  } catch {
+    // Interaction may have expired
+  }
+  return false;
+}
+
 export class AgentComponentButton extends Button {
   label = AGENT_BUTTON_KEY;
   customId = `${AGENT_BUTTON_KEY}:seed=1`;
@@ -145,39 +234,15 @@ export class AgentComponentButton extends Button {
     const rawGuildId = interaction.rawData.guild_id;
     const isDirectMessage = !rawGuildId;
 
-    // DM authorization check - enforce allowFrom list if configured
     if (isDirectMessage) {
-      const dmPolicy = this.ctx.dmPolicy ?? "pairing";
-      if (dmPolicy === "disabled") {
-        logVerbose("agent button: blocked (DM policy disabled)");
-        try {
-          await interaction.reply({
-            content: "DM interactions are disabled.",
-            ephemeral: true,
-          });
-        } catch {
-          // Interaction may have expired
-        }
+      const authorized = await ensureDmComponentAuthorized({
+        ctx: this.ctx,
+        interaction,
+        user,
+        componentLabel: "button",
+      });
+      if (!authorized) {
         return;
-      }
-      if (dmPolicy !== "open" && this.ctx.allowFrom) {
-        const allowList = normalizeDiscordAllowList(this.ctx.allowFrom, [
-          "discord:",
-          "user:",
-          "pk:",
-        ]);
-        if (allowList && !allowListMatches(allowList, { id: userId, name: user.username })) {
-          logVerbose(`agent button: blocked DM user ${userId} (not in allowFrom)`);
-          try {
-            await interaction.reply({
-              content: "You are not authorized to use this button.",
-              ephemeral: true,
-            });
-          } catch {
-            // Interaction may have expired
-          }
-          return;
-        }
       }
     }
 
@@ -335,39 +400,15 @@ export class AgentSelectMenu extends StringSelectMenu {
     const rawGuildId = interaction.rawData.guild_id;
     const isDirectMessage = !rawGuildId;
 
-    // DM authorization check - enforce allowFrom list if configured
     if (isDirectMessage) {
-      const dmPolicy = this.ctx.dmPolicy ?? "pairing";
-      if (dmPolicy === "disabled") {
-        logVerbose("agent select: blocked (DM policy disabled)");
-        try {
-          await interaction.reply({
-            content: "DM interactions are disabled.",
-            ephemeral: true,
-          });
-        } catch {
-          // Interaction may have expired
-        }
+      const authorized = await ensureDmComponentAuthorized({
+        ctx: this.ctx,
+        interaction,
+        user,
+        componentLabel: "select menu",
+      });
+      if (!authorized) {
         return;
-      }
-      if (dmPolicy !== "open" && this.ctx.allowFrom) {
-        const allowList = normalizeDiscordAllowList(this.ctx.allowFrom, [
-          "discord:",
-          "user:",
-          "pk:",
-        ]);
-        if (allowList && !allowListMatches(allowList, { id: userId, name: user.username })) {
-          logVerbose(`agent select: blocked DM user ${userId} (not in allowFrom)`);
-          try {
-            await interaction.reply({
-              content: "You are not authorized to use this select menu.",
-              ephemeral: true,
-            });
-          } catch {
-            // Interaction may have expired
-          }
-          return;
-        }
       }
     }
 
